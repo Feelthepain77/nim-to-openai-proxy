@@ -89,7 +89,8 @@ const MODEL_MAPPING = {
   'm3': 'minimaxai/minimax-m3',
   'glm-5.3': 'z-ai/glm-5.3',
   'glm-5.2': 'z-ai/glm-5.2',
-  'glm-5.3-flash': 'z-ai/glm-5.3-flash'
+  'glm-5.3-flash': 'z-ai/glm-5.3-flash',
+  'mistral-max': 'mistralai/mistral-large-4-1t-a52b'
 };
 
 // Used when an unrecognized alias is requested. Must point at a live model.
