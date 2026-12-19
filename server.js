@@ -92,7 +92,7 @@ const MODEL_MAPPING = {
   'glm-5.2': 'z-ai/glm-5.2',
   'glm-5.3-flash': 'z-ai/glm-5.3-flash',
   'mistral-max': 'mistralai/mistral-large-4-1t-a52b',
-  'nemotron': 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+  'nemotron': 'nvidia/nemotron-3-ultra-550b-a55b'
 };
 
 // Used when an unrecognized alias is requested. Must point at a live model.
