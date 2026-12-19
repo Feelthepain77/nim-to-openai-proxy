@@ -5,6 +5,7 @@ const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 const https = require('https');
+const { PassThrough } = require('stream');
 const { StringDecoder } = require('string_decoder');
 const { timingSafeEqual } = require('crypto');
 const { SHOW_REASONING, getReasoningPayload, resolveEffectiveThinking, StreamNormalizer, normalizeNonStreamChoice } = require('./reasoning');
@@ -272,7 +273,96 @@ function setCooldown(model, ms) {
   modelCooldowns.set(model, Date.now() + ms);
 }
 
-async function callWithFallback(baseRequest, models, enableThinking, clientReasoningEffort, hasTools) {
+function hasAssistantOutput(message, includeReasoning) {
+  if (!message) return false;
+  const content = message.content;
+  const hasContent = typeof content === 'string'
+    ? content.trim().length > 0
+    : Array.isArray(content) && content.length > 0;
+
+  return hasContent ||
+    !!message.refusal ||
+    !!message.tool_calls?.length ||
+    !!message.function_call ||
+    (includeReasoning && !!(message.reasoning || message.reasoning_content));
+}
+
+function streamHasAssistantOutput(line, includeReasoning) {
+  if (!line.startsWith('data: ') || line.trim() === 'data: [DONE]') return false;
+
+  try {
+    const data = JSON.parse(line.slice(6));
+    return (data.choices || []).some(choice => {
+      const delta = choice.delta || {};
+      return hasAssistantOutput(delta, includeReasoning);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function waitForStreamOutput(stream, includeReasoning) {
+  return new Promise((resolve, reject) => {
+    let bufferedChunks = [];
+    let buffer = '';
+    let bufferedLength = 0;
+    const decoder = new StringDecoder('utf8');
+
+    const cleanup = () => {
+      stream.removeListener('data', onData);
+      stream.removeListener('end', onEnd);
+      stream.removeListener('error', onError);
+    };
+
+    const replayStream = () => {
+      const replay = new PassThrough();
+      const onSourceError = error => replay.destroy(error);
+      stream.once('error', onSourceError);
+      replay.once('close', () => stream.removeListener('error', onSourceError));
+      replay.write(Buffer.concat(bufferedChunks, bufferedLength));
+      bufferedChunks = [];
+      stream.pipe(replay);
+      return replay;
+    };
+
+    const onData = chunk => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bufferedChunks.push(bytes);
+      bufferedLength += bytes.length;
+      buffer += decoder.write(bytes);
+
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      if (lines.some(line => streamHasAssistantOutput(line, includeReasoning)) ||
+          streamHasAssistantOutput(buffer, includeReasoning)) {
+        stream.pause();
+        cleanup();
+        resolve(replayStream());
+      } else if (bufferedLength > MAX_BUFFER_SIZE) {
+        stream.pause();
+        cleanup();
+        resolve(replayStream());
+      }
+    };
+
+    const onEnd = () => {
+      decoder.end();
+      cleanup();
+      resolve(false);
+    };
+
+    const onError = error => {
+      cleanup();
+      reject(error);
+    };
+
+    stream.on('data', onData);
+    stream.once('end', onEnd);
+    stream.once('error', onError);
+  });
+}
+
+async function callWithFallback(baseRequest, models, enableThinking, clientReasoningEffort, hasTools, includeReasoning) {
   let lastError = null;
   const timeoutMs = resolveEffectiveThinking(enableThinking, clientReasoningEffort)
     ? REASONING_REQUEST_TIMEOUT_MS
@@ -303,6 +393,19 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
           timeout: timeoutMs
         }
       );
+
+      if (baseRequest.stream) {
+        const replayedStream = await waitForStreamOutput(res.data, includeReasoning);
+        if (!replayedStream) {
+          throw new Error(`Model ${model} returned no assistant output`);
+        }
+        res.data = replayedStream;
+      } else if (!(res.data?.choices || []).some(choice =>
+        hasAssistantOutput(choice.message, includeReasoning)
+      )) {
+        throw new Error(`Model ${model} returned no assistant output`);
+      }
+
       return { response: res, model };
     } catch (err) {
       lastError = err;
@@ -460,18 +563,18 @@ app.post('/v1/chat/completions', async (req, res) => {
       stream: stream || false
     };
 
+    const inlineReasoning = req.headers['x-reasoning-format'] === 'inline';
     const { response, model: usedModel } = await callWithFallback(
       baseRequest,
       modelChain,
       ENABLE_THINKING_MODE,
       reasoning_effort,
-      !!req.body.tools
+      !!req.body.tools,
+      SHOW_REASONING || inlineReasoning
     );
 
     upstreamStream = response.data;
     console.log('[PROXY] Model used:', usedModel);
-
-    const inlineReasoning = req.headers['x-reasoning-format'] === 'inline';
 
     if (stream) {
       res.setHeader('Content-Type', 'text/event-stream');
