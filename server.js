@@ -46,6 +46,7 @@ const nim = axios.create({
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 180000;
 const REASONING_REQUEST_TIMEOUT_MS = Number(process.env.REASONING_REQUEST_TIMEOUT_MS) || 480000;
 const VALIDATION_TIMEOUT_MS = 15000;
+const MODEL_CATALOG_CACHE_MS = 5 * 60 * 1000;
 const MAX_BUFFER_SIZE = 1024 * 1024; // 1MB
 
 if (ENABLE_THINKING_MODE) console.log('[CONFIG] Thinking mode: ENABLED');
@@ -186,6 +187,28 @@ async function fetchLiveModelIds() {
   return new Set((response.data.data || []).map(m => m.id));
 }
 
+let cachedModelIds = null;
+let modelCatalogFetchedAt = 0;
+let modelCatalogRequest = null;
+
+async function getLiveModelIds(forceRefresh = false) {
+  const cacheIsFresh = cachedModelIds && Date.now() - modelCatalogFetchedAt < MODEL_CATALOG_CACHE_MS;
+  if (!forceRefresh && cacheIsFresh) return cachedModelIds;
+  if (modelCatalogRequest) return modelCatalogRequest;
+
+  modelCatalogRequest = fetchLiveModelIds()
+    .then(modelIds => {
+      cachedModelIds = modelIds;
+      modelCatalogFetchedAt = Date.now();
+      return modelIds;
+    })
+    .finally(() => {
+      modelCatalogRequest = null;
+    });
+
+  return modelCatalogRequest;
+}
+
 async function validateModels() {
   if (SKIP_VALIDATION) {
     console.log('[VALIDATION] Skipped (SKIP_VALIDATION=true)');
@@ -194,7 +217,7 @@ async function validateModels() {
 
   console.log('[VALIDATION] Checking model availability via /v1/models...');
   try {
-    const availableModels = await fetchLiveModelIds();
+    const availableModels = await getLiveModelIds();
 
     const invalid = [];
     for (const [alias, nimId] of Object.entries(MODEL_MAPPING)) {
@@ -493,38 +516,42 @@ app.get('/health', (req, res) => {
 });
 
 app.get('/v1/models', async (req, res) => {
-  if (req.query.live !== 'true') {
-    return res.json({
-      object: 'list',
-      data: Object.keys(MODEL_MAPPING).map(id => ({
-        id,
-        object: 'model',
-        created: Math.floor(Date.now() / 1000), // OpenAI spec expects Unix seconds
-        owned_by: 'nim-proxy'
-      }))
-    });
-  }
-
-  // Cross-checks every alias against NIM's live catalog on demand.
   try {
-    const availableModels = await fetchLiveModelIds();
-    const data = Object.entries(MODEL_MAPPING).map(([id, backend]) => ({
+    const live = req.query.live === 'true';
+    const availableModels = await getLiveModelIds(live);
+    const created = Math.floor(Date.now() / 1000);
+    const aliases = Object.entries(MODEL_MAPPING).map(([id, backend]) => ({
       id,
       object: 'model',
-      created: Math.floor(Date.now() / 1000),
+      created,
       owned_by: 'nim-proxy',
-      backend,
-      available: availableModels.has(backend)
+      ...(live && {
+        backend,
+        available: availableModels.has(backend)
+      })
     }));
+    const catalogModels = [...availableModels]
+      .filter(id => !Object.hasOwn(MODEL_MAPPING, id))
+      .map(id => ({
+        id,
+        object: 'model',
+        created,
+        owned_by: 'nvidia',
+        ...(live && { available: true })
+      }));
 
-    res.json({
+    const response = {
       object: 'list',
-      data,
-      live_check: {
+      data: [...aliases, ...catalogModels]
+    };
+    if (live) {
+      response.live_check = {
         checked_at: new Date().toISOString(),
-        unavailable_aliases: data.filter(m => !m.available).map(m => m.id)
-      }
-    });
+        unavailable_aliases: aliases.filter(m => !m.available).map(m => m.id)
+      };
+    }
+
+    res.json(response);
   } catch (err) {
     console.warn(`[MODELS] Live check failed: ${err.message}`);
     res.status(502).json({
@@ -546,8 +573,12 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     let primaryModel = MODEL_MAPPING[model];
     if (!primaryModel) {
-      console.warn(`[PROXY] Unknown model alias "${model}", falling back to default: ${DEFAULT_MODEL}`);
-      primaryModel = DEFAULT_MODEL;
+      if (typeof model === 'string' && model.includes('/')) {
+        primaryModel = model;
+      } else {
+        console.warn(`[PROXY] Unknown model alias "${model}", falling back to default: ${DEFAULT_MODEL}`);
+        primaryModel = DEFAULT_MODEL;
+      }
     }
 
     // De-dupe: avoids retrying the same model twice if it's also in FALLBACK_MODELS.

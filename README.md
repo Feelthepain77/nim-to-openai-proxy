@@ -84,7 +84,7 @@ You need to login to Railway with your Github. **Fork the repo before deploying.
 After you have made a deployment, you need to wait around 3 minutes for it to finish deploying. Then go into the "variables" tab, and create an env var with the name "NIM_API_KEY", and enter your NVAPI key into the variable. Next in your deployment go to the settings page, and there the networking section. Generate a public URL for your deployment. This is necessary to access it. Now your proxy is ready.
 
 ### Important Information
-You can check the status of your proxy with the "/health" endpoint, and a list of models with "/v1/models". These endpoints intentionally do not require the auth, so clients can verify connectivity before configuring auth.
+You can check the status of your proxy with the "/health" endpoint, and a list of models with "/v1/models". The model list includes the aliases configured in the proxy and the models available through your NVIDIA NIM API key; you can also request a model by its NIM model ID directly. These endpoints intentionally do not require the auth, so clients can verify connectivity before configuring auth.
 Your actual chat endpoint is in "/v1/chat/completions", and is the one you use in Janitor AI/SillyTavern or whatever platform you use.
 The client never sees your NVAPI key, which is why we don't use it as the auth, since the whole point of the auth configuration is so that your NVAPI key is not stored on your client.
 
